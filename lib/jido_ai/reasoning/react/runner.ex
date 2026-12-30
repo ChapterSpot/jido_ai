@@ -261,11 +261,11 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
         )
 
       case request_turn(state, owner, ref, config, request.messages, request.llm_opts, request.model) do
-        {:ok, state, turn, response_id} ->
+        {:ok, state, turn, served} ->
           state =
             state
             |> State.merge_usage(turn.usage)
-            |> State.put_llm_response_id(response_id)
+            |> State.put_llm_response_id(served.id)
 
           case validate_terminal_response(turn) do
             :ok ->
@@ -278,6 +278,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
                   %{
                     call_id: call_id,
                     model: turn.model,
+                    response_model: served.model,
                     turn_type: turn.type,
                     text: turn.text,
                     thinking_content: turn.thinking_content,
@@ -485,7 +486,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
         announce_stream_control(owner, ref, stream_response)
 
         case consume_stream(state, owner, ref, config, stream_response, model) do
-          {:ok, updated_state, turn, response_id} -> {:ok, updated_state, turn, response_id}
+          {:ok, updated_state, turn, served} -> {:ok, updated_state, turn, served}
           {:error, updated_state, reason} -> {:error, updated_state, reason, :llm_stream}
         end
 
@@ -526,7 +527,9 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
           |> Turn.from_response(model: Jido.AI.model_label(model))
           |> apply_stream_accumulator(current_state)
 
-        {:ok, current_state, turn, extract_response_id(response)}
+        # ReqLLM rebuilds a streamed response with the requested model id, so the
+        # model the provider says it ran is only in the stream's meta chunks.
+        {:ok, current_state, turn, %{id: extract_response_id(response), model: Process.get(stream_model_key(ref))}}
 
       {:error, reason} ->
         {:error, current_stream_state(state_key, state), reason}
@@ -537,11 +540,12 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   after
     Process.delete(stream_state_key(ref))
     Process.delete(stream_signal_key(ref))
+    Process.delete(stream_model_key(ref))
   end
 
   defp consume_generate(%State{} = state, %Config{} = _config, response, model) do
     turn = Turn.from_response(response, model: Jido.AI.model_label(model))
-    {:ok, state, turn, extract_response_id(response)}
+    {:ok, state, turn, %{id: extract_response_id(response), model: Map.get(response, :model)}}
   rescue
     e ->
       {:error, state, %{error: Exception.message(e), type: e.__struct__}, :llm_response}
@@ -1264,6 +1268,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     |> Keyword.put(:on_chunk, fn chunk ->
       note_stream_chunk_activity(chunk, state_key, owner, ref, trace_cfg, heartbeat_interval_ms)
     end)
+    |> Keyword.put(:on_meta, fn chunk -> note_response_model(chunk, ref) end)
     |> maybe_put_stream_callback(trace_cfg, :on_result, fn text ->
       emit_stream_delta(state_key, owner, ref, :content, text, model)
     end)
@@ -1317,6 +1322,13 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
   defp stream_state_key(ref), do: {__MODULE__, :stream_state, ref}
   defp stream_signal_key(ref), do: {__MODULE__, :stream_signal, ref}
+  defp stream_model_key(ref), do: {__MODULE__, :stream_model, ref}
+
+  defp note_response_model(%{metadata: %{response_model: model}}, ref) when is_binary(model) do
+    Process.put(stream_model_key(ref), model)
+  end
+
+  defp note_response_model(_chunk, _ref), do: :ok
 
   defp note_stream_chunk_activity(chunk, state_key, owner, ref, trace_cfg, heartbeat_interval_ms) do
     case current_stream_state(state_key, nil) do

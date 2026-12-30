@@ -551,6 +551,7 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
       {:ok,
        %{
          message: %{content: "Hello from generate", tool_calls: nil},
+         model: "served-model",
          finish_reason: :stop,
          usage: %{input_tokens: 3, output_tokens: 2}
        }}
@@ -571,6 +572,7 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
 
     llm_completed = Enum.find(events, &(&1.kind == :llm_completed))
     assert llm_completed.data.text == "Hello from generate"
+    assert llm_completed.data.response_model == "served-model"
     assert llm_completed.data.turn_type == :final_answer
 
     request_completed = Enum.find(events, &(&1.kind == :request_completed))
@@ -830,6 +832,39 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
 
     refute_receive {:unexpected_websocket_start, _model}, 100
     assert Enum.any?(events, &(&1.kind == :request_completed))
+  end
+
+  test "llm_completed carries the model each streamed response names" do
+    Mimic.stub(ReqLLM.Generation, :stream_text, fn _model, _messages, _opts ->
+      count = :persistent_term.get({__MODULE__, :llm_call_count}, 0) + 1
+      :persistent_term.put({__MODULE__, :llm_call_count}, count)
+
+      chunks =
+        case count do
+          1 ->
+            [
+              ReqLLM.StreamChunk.meta(%{response_model: "served-model"}),
+              ReqLLM.StreamChunk.tool_call("calculator", %{"a" => 2, "b" => 3}, %{id: "call_calc_1"})
+            ]
+
+          2 ->
+            [ReqLLM.StreamChunk.text("Result is 5")]
+        end
+
+      finish_reason = if count == 1, do: :tool_calls, else: :stop
+      {:ok, responses_stream_response(chunks, %{finish_reason: finish_reason}, "openai:gpt-4o-mini")}
+    end)
+
+    config =
+      Config.new(%{model: "openai:gpt-4o-mini", tools: %{CalculatorTool.name() => CalculatorTool}})
+
+    completed =
+      "Calculate 2 + 3"
+      |> ReAct.stream(config)
+      |> Enum.filter(&(&1.kind == :llm_completed))
+
+    assert Enum.map(completed, & &1.data.model) == ["openai:gpt-4o-mini", "openai:gpt-4o-mini"]
+    assert Enum.map(completed, & &1.data.response_model) == ["served-model", nil]
   end
 
   test "passes previous_response_id between streaming tool rounds for OpenAI Responses models" do
